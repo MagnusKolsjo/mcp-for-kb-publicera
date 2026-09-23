@@ -21,6 +21,7 @@ import os
 import re
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -57,6 +58,13 @@ DDK_FILTER: list[str] = [c.strip() for c in _ddk_ravar.split(",") if c.strip()]
 PUBLICERA_BASE = "https://publicera.kb.se"
 HTTP_TIMEOUT = int(os.getenv("PUBLICERA_TIMEOUT", "30"))
 HTTP_PAUS = float(os.getenv("PUBLICERA_PAUS_SEKUNDER", "0.5"))
+
+# Publicera har botskyddet Anubis framför sajten. Det släpper igenom en ärlig,
+# identifierbar klient men utmanar webbläsarlika User-Agents, så strängen
+# nedan ska förbli projektets egen och aldrig efterlikna en webbläsare.
+PUBLICERA_USER_AGENT = (
+    "mcp-for-kb-publicera/1.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"
+)
 
 # Query-expansion (valfritt)
 QUERY_EXPANSION_ENABLED     = os.getenv("QUERY_EXPANSION_ENABLED", "false").lower() == "true"
@@ -521,17 +529,102 @@ def _tolka_post(record) -> dict | None:
 
 
 def hamta_artikel_fran_oai(spec: str, oai_id: str) -> dict | None:
+    """
+    Hämtar en post med OAI-PMH GetRecord.
+
+    Returnerar None om Publicera svarar att posten inte finns. Kastar
+    BotskyddFel om Anubis svarar i stället för OAI-servern, och
+    PubliceraFel vid övriga fel.
+    """
     url = (
         f"{PUBLICERA_BASE}/{spec}/oai"
         f"?verb=GetRecord&metadataPrefix=oai_dc&identifier={oai_id}"
     )
+    innehall = _http_get(url)
     try:
-        with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT) as resp:
-            root = ET.fromstring(resp.read())
-        records = root.findall(f".//{{{NS_OAI}}}record")
-        return _tolka_post(records[0]) if records else None
-    except Exception:
-        return None
+        root = ET.fromstring(innehall)
+    except ET.ParseError as fel:
+        raise PubliceraFel(
+            f"svaret för tidskriften '{spec}' är inte OAI-PMH-XML"
+        ) from fel
+
+    fel_elem = root.find(f".//{{{NS_OAI}}}error")
+    if fel_elem is not None:
+        kod = fel_elem.get("code", "")
+        if kod == "idDoesNotExist":
+            return None
+        raise PubliceraFel(f"OAI-PMH-fel {kod}: {(fel_elem.text or '').strip()}")
+
+    records = root.findall(f".//{{{NS_OAI}}}record")
+    return _tolka_post(records[0]) if records else None
+
+
+# ---------------------------------------------------------------------------
+# HTTP och botskydd
+# ---------------------------------------------------------------------------
+
+
+class PubliceraFel(Exception):
+    """Publicera kunde inte nås eller svarade med något oväntat."""
+
+
+class BotskyddFel(Exception):
+    """
+    Publicera svarade med botskyddet Anubis i stället för det begärda innehållet.
+
+    Anubis svarar med en HTML-sida (en JavaScript-utmaning eller en
+    avvisning) där OAI-PMH-XML, en PDF eller en artikelsida väntades. Utan
+    särskild hantering blir det ett parse-fel, en tom galley-lista eller,
+    för HTML-galleys, en utmaningssida som cachas som artikelns fulltext.
+    Undantaget skiljer botskyddet från vanliga hämtningsfel, så att
+    verktyget kan säga vad som hänt.
+    """
+
+    def __init__(self, url: str):
+        super().__init__(f"Anubis botskydd svarade för {url}")
+        self.url = url
+
+
+# Markörer som bara finns på Anubis egna sidor: de inbäddade JSON-blocken och
+# sökvägen till dess statiska filer. Ordet "Anubis" ensamt räcker inte, det
+# kan stå i en artikel om egyptisk religion.
+_ANUBIS_MARKORER = (b"anubis_challenge", b"anubis_version", b"/.within.website/")
+
+
+def _ar_anubis(innehall: bytes) -> bool:
+    """Sant om innehållet är en HTML-sida från Anubis och inte källans eget svar."""
+    borjan = innehall[:512].lstrip().lower()
+    if not (borjan.startswith(b"<!doctype html") or borjan.startswith(b"<html")):
+        return False
+    return any(markor in innehall for markor in _ANUBIS_MARKORER)
+
+
+def _http_get(url: str) -> bytes:
+    """
+    Hämtar url med projektets User-Agent.
+
+    Kastar BotskyddFel när Anubis svarar i stället för källan, och
+    PubliceraFel vid nätverks- och HTTP-fel.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": PUBLICERA_USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            innehall = resp.read()
+    except urllib.error.HTTPError as fel:
+        # Anubis kan svara med en felkod; det är sidan i svaret som avgör
+        # om det är botskyddet eller källan själv som sa nej.
+        try:
+            kropp = fel.read()
+        except Exception:
+            kropp = b""
+        if _ar_anubis(kropp):
+            raise BotskyddFel(url) from fel
+        raise PubliceraFel(f"HTTP {fel.code} för {url}") from fel
+    except (urllib.error.URLError, OSError) as fel:
+        raise PubliceraFel(f"{url} svarar inte ({fel})") from fel
+    if _ar_anubis(innehall):
+        raise BotskyddFel(url)
+    return innehall
 
 
 # ---------------------------------------------------------------------------
@@ -539,21 +632,10 @@ def hamta_artikel_fran_oai(spec: str, oai_id: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
-def _http_get(url: str) -> bytes | None:
-    try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "mcp-for-kb-publicera/1.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"}
-        )
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            return resp.read()
-    except Exception:
-        return None
-
-
 def _http_head_content_type(url: str) -> str | None:
     try:
         req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "mcp-for-kb-publicera/1.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"}
+            url, method="HEAD", headers={"User-Agent": PUBLICERA_USER_AGENT}
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             ct = resp.headers.get("Content-Type", "")
@@ -566,10 +648,14 @@ def hamta_galley_urls(landningssida_url: str) -> dict[str, str]:
     """
     Hämtar galley-URL:er från artikelns landningssida.
     OJS exponerar galleys som <a class="obj_galley_link ..."> i HTML:en.
-    Returnerar {content_type: download_url}.
+    Returnerar {content_type: download_url}, tomt om sidan inte kan hämtas.
+    BotskyddFel släpps igenom: en utmaningssida saknar galley-länkar och
+    skulle annars se ut som en artikel utan fulltext.
     """
-    content = _http_get(landningssida_url)
-    if not content:
+    try:
+        content = _http_get(landningssida_url)
+    except PubliceraFel as fel:
+        log.warning("Landningssidan kunde inte hämtas: %s", fel)
         return {}
 
     html = content.decode("utf-8", errors="replace")
@@ -689,8 +775,10 @@ def hamta_fulltext(artikel: dict) -> tuple[str, str] | None:
     if not valt:
         return None
     content_type, download_url = valt
-    content = _http_get(download_url)
-    if not content:
+    try:
+        content = _http_get(download_url)
+    except PubliceraFel as fel:
+        log.warning("Fulltexten kunde inte hämtas: %s", fel)
         return None
     text = extrahera_text(content, content_type)
     return (text, content_type) if text.strip() else None
@@ -1075,35 +1163,53 @@ def publicera_hamta_artikel(
     if not oai_id:
         raise ToolError("Ange ett oai_id.")
 
-    with _anslutning() as conn:
-        artikel = hamta_cachad_artikel(conn, oai_id)
+    try:
+        with _anslutning() as conn:
+            artikel = hamta_cachad_artikel(conn, oai_id)
 
-        if not artikel:
-            if not spec:
-                raise ToolError(
-                    f"Artikeln {oai_id} finns inte i cachen. Ange spec "
-                    "(tidskriftskoden, t.ex. 'ejels') för att hämta den från "
-                    "Publicera. Koden finns i publicera_sok och "
-                    "publicera_lista_tidskrifter."
-                )
-            ny = hamta_artikel_fran_oai(spec, oai_id)
-            if not ny:
-                raise ToolError(
-                    f"Kunde inte hämta {oai_id} via OAI-PMH för tidskriften "
-                    f"'{spec}'. Kontrollera att oai_id och spec hör ihop."
-                )
-            if not ny.get("spec"):
-                ny["spec"] = spec
-            spara_artikel(conn, ny)
-            artikel = hamta_cachad_artikel(conn, oai_id) or ny
+            if not artikel:
+                if not spec:
+                    raise ToolError(
+                        f"Artikeln {oai_id} finns inte i cachen. Ange spec "
+                        "(tidskriftskoden, t.ex. 'ejels') för att hämta den från "
+                        "Publicera. Koden finns i publicera_sok och "
+                        "publicera_lista_tidskrifter."
+                    )
+                try:
+                    ny = hamta_artikel_fran_oai(spec, oai_id)
+                except PubliceraFel as fel:
+                    raise ToolError(
+                        f"Kunde inte hämta {oai_id} från Publicera: {fel}. "
+                        f"Kontrollera att '{spec}' är tidskriftens spec-kod, "
+                        "eller försök igen om en stund."
+                    ) from fel
+                if not ny:
+                    raise ToolError(
+                        f"Artikeln {oai_id} finns inte i tidskriften '{spec}' "
+                        "enligt Publicera. Kontrollera att oai_id och spec hör ihop."
+                    )
+                if not ny.get("spec"):
+                    ny["spec"] = spec
+                spara_artikel(conn, ny)
+                artikel = hamta_cachad_artikel(conn, oai_id) or ny
 
-        fulltext = artikel.get("fulltext")
-        fulltext_format = artikel.get("fulltext_format")
-        if not fulltext:
-            resultat = hamta_fulltext(artikel)
-            if resultat:
-                fulltext, fulltext_format = resultat
-                spara_fulltext(conn, oai_id, fulltext, fulltext_format)
+            fulltext = artikel.get("fulltext")
+            fulltext_format = artikel.get("fulltext_format")
+            if not fulltext:
+                resultat = hamta_fulltext(artikel)
+                if resultat:
+                    fulltext, fulltext_format = resultat
+                    spara_fulltext(conn, oai_id, fulltext, fulltext_format)
+    except BotskyddFel as fel:
+        log.warning("%s", fel)
+        raise ToolError(
+            "Publicera (publicera.kb.se) svarade med sitt botskydd Anubis i "
+            f"stället för det begärda innehållet ({fel.url}). Servern "
+            "identifierar sig med en egen User-Agent som Anubis normalt "
+            "släpper igenom, så skyddet har troligen skärpts eller sajten är "
+            "hårt belastad. Inget har cachats från svaret. Försök igen om en "
+            "stund, eller läs artikeln i en webbläsare."
+        ) from fel
 
     if fulltext and fran_tecken and fran_tecken >= len(fulltext):
         raise ToolError(
