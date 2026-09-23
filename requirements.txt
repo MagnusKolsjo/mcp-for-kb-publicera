@@ -1,7 +1,8 @@
 # KB Publicera MCP-server — beroenden
 
-# MCP-protokoll (Claude Desktop-integration)
-mcp>=1.0.0
+# MCP-protokoll. 2.x krävs för MCPServer; uvicorn och starlette för
+# http-läget följer med som beroenden.
+mcp>=2.0,<3
 
 # PostgreSQL
 psycopg2-binary>=2.9

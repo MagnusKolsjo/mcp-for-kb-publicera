@@ -11,14 +11,15 @@ Verktyg:
     publicera_hamta_artikel      — hämtar fulltext on demand (XML > HTML > EPUB > PDF)
 
 Konfiguration: se config.example.env
-Transport: stdio (för Claude Desktop)
+Transport: stdio eller http, väljs med MCP_TRANSPORT (se mcp_transport.py)
 """
 
-import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
+import sqlite3
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -26,14 +27,24 @@ import zipfile
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Annotated, TypedDict
 
 from dotenv import load_dotenv
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from pydantic import Field
 
 _SCRIPT_DIR = Path(__file__).parent.resolve()
+# .env läses före allt annat: servern ärver inte klientens shell-miljö, och
+# konfigurationen nedan läses vid modulinläsning.
 load_dotenv(_SCRIPT_DIR / ".env")
+
+from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
+
+from mcp_annotationer import CACHE_HINTAR, LASNING_DB, LASNING_EXTERN  # noqa: E402
+from mcp_transport import starta  # noqa: E402
+
+log = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%H:%M:%S")
 
 # ---------------------------------------------------------------------------
 # Konfiguration
@@ -88,7 +99,6 @@ def _hamta_db():
         import psycopg2.extras
         return psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
     else:
-        import sqlite3
         db_fil = DATABASE_URL.replace("sqlite:///", "") or "publicera_kb_cache.db"
         if not os.path.isabs(db_fil):
             db_fil = str(_SCRIPT_DIR / db_fil)
@@ -138,9 +148,47 @@ def _normalisera_rad(row) -> dict | None:
     return d
 
 
-import logging
-log = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%H:%M:%S")
+def _ar_databasfel(fel: Exception) -> bool:
+    """Sant om undantaget kommer från databasdrivrutinen och inte från koden."""
+    if isinstance(fel, sqlite3.Error):
+        return True
+    if _ar_postgres():
+        import psycopg2
+        return isinstance(fel, psycopg2.Error)
+    return False
+
+
+@contextlib.contextmanager
+def _anslutning():
+    """
+    Per-anrops-anslutning för verktygen.
+
+    Databasfel översätts till ToolError: annars får klienten bara ett
+    orsakslöst "Error executing tool", och det går inte att skilja en
+    nedstängd databas från en bugg. Detaljerna loggas på stderr, eftersom
+    drivrutinens meddelande kan innehålla värdnamn och användarnamn.
+    """
+    try:
+        conn = _hamta_db()
+    except Exception as fel:
+        log.error("Databasanslutningen misslyckades: %s", fel)
+        raise ToolError(
+            "Databasen kan inte nås. Kontrollera DATABASE_URL och att "
+            "databasservern är igång."
+        ) from fel
+    try:
+        yield conn
+    except Exception as fel:
+        if not _ar_databasfel(fel):
+            raise
+        log.error("Databasfrågan misslyckades: %s", fel)
+        raise ToolError(
+            "Databasfrågan misslyckades. Har tidskrifterna inventerats och "
+            "metadata synkats (01_inventera_tidskrifter.py --spara-db och "
+            "02_synka_metadata.py)?"
+        ) from fel
+    finally:
+        conn.close()
 
 
 def expandera_fraga(query: str) -> list[str]:
@@ -749,164 +797,113 @@ def hamta_cachad_artikel(conn, oai_id: str) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# MCP-server och verktyg
+# MCP-server
 # ---------------------------------------------------------------------------
 
-server = Server("publicera-kb")
-
-
-@server.list_tools()
-async def list_tools() -> list[Tool]:
-    return [
-        Tool(
-            name="publicera_lista_tidskrifter",
-            description=(
-                "Listar alla indexerade tidskrifter på KB Publicera med DDK-avdelning "
-                "och antal cachade artiklar. Använd för att ge en källöversikt eller "
-                "för att hitta rätt tidskriftskod (spec) inför en artikelsökning."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "ddk_filter": {
-                        "type": "string",
-                        "description": (
-                            "Filtrera på DDK-avdelning, t.ex. '340' för juridik. "
-                            "Lämna tomt för alla konfigurerade avdelningar."
-                        ),
-                    }
-                },
-            },
-        ),
-        Tool(
-            name="publicera_sok",
-            description=(
-                "Sökning i titlar och abstrakt för artiklar på KB Publicera. "
-                "Söker i all cachad data. Returnerar träffar med "
-                "titel, författare, år, tidskrift och abstrakt."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "sokterm": {
-                        "type": "string",
-                        "description": (
-                            "Sökterm eller kommaseparerad lista av termer. "
-                            "Varje kommaavdelad term matchas med OR-logik — "
-                            "t.ex. 'rättssäkerhet, legal certainty, Rechtssicherheit' "
-                            "hittar artiklar som innehåller någon av termerna. "
-                            "Ord inom en term matchas med AND."
-                        ),
-                    },
-                    "ddk_avdelning": {
-                        "type": "string",
-                        "description": (
-                            "Begränsa till en eller flera DDK-avdelningar, "
-                            "kommaseparerade, t.ex. '340,350' eller '900'. "
-                            "Lämna tomt för att söka i alla avdelningar."
-                        ),
-                    },
-                    "max_resultat": {
-                        "type": "integer",
-                        "description": "Maximalt antal resultat (standard: 10, max: 50).",
-                        "default": 10,
-                    },
-                },
-                "required": ["sokterm"],
-            },
-        ),
-        Tool(
-            name="publicera_hamta_artikel",
-            description=(
-                "Hämtar fullständig metadata och fulltext för en specifik artikel. "
-                "Laddar ned och konverterar från bästa tillgängliga format i prioritetsordning: "
-                "XML > HTML > EPUB > PDF. Resultatet cachelagras i PostgreSQL. "
-                "Kräver oai_id; ange även spec om artikeln inte redan finns i cachen."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "oai_id": {
-                        "type": "string",
-                        "description": (
-                            "Artikelns OAI-identifierare, "
-                            "t.ex. 'oai:ojs.publicera.kb.se:article/17638'."
-                        ),
-                    },
-                    "spec": {
-                        "type": "string",
-                        "description": (
-                            "Tidskriftens spec-kod, t.ex. 'ejels' eller 'sjpa'. "
-                            "Krävs om artikeln inte finns i cachen."
-                        ),
-                    },
-                    "max_tecken": {
-                        "type": "integer",
-                        "description": (
-                            "Teckentak för fulltexten (standard 8 000, 0 = hela artikeln). "
-                            "Höj taket eller använd fran_tecken för att läsa vidare i "
-                            "längre artiklar."
-                        ),
-                        "default": 8000,
-                    },
-                    "fran_tecken": {
-                        "type": "integer",
-                        "description": "Börja fulltexten vid denna teckenposition — för att läsa vidare.",
-                        "default": 0,
-                    },
-                },
-                "required": ["oai_id"],
-            },
-        ),
-    ]
-
-
-@server.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-    # Schema-init sker i main() vid uppstart; anrop öppnar bara en per-anrops-anslutning.
-    conn = _hamta_db()
-    try:
-        match name:
-            case "publicera_lista_tidskrifter":
-                return await _lista_tidskrifter(conn, arguments)
-            case "publicera_sok":
-                return await _sok(conn, arguments)
-            case "publicera_hamta_artikel":
-                return await _hamta_artikel(conn, arguments)
-            case _:
-                return [TextContent(type="text", text=f"Okänt verktyg: {name}")]
-    finally:
-        conn.close()
+mcp = MCPServer(
+    "publicera-kb",
+    instructions=(
+        "MCP-server för öppet tillgängliga svenska vetenskapliga tidskrifter på "
+        "KB Publicera (publicera.kb.se). Verktygen har prefixet publicera_. "
+        "ARBETSORDNING: publicera_lista_tidskrifter ger tidskrifternas spec-kod och "
+        "DDK-avdelning. publicera_sok söker i titlar och abstrakt i den lokala cachen "
+        "och returnerar oai_id och spec för varje träff. publicera_hamta_artikel tar "
+        "oai_id och spec därifrån och hämtar fulltexten från Publicera. "
+        "SÖKTERMER: kommatecken skiljer OR-grenar, orden inom en gren matchas med AND. "
+        "Tidskrifterna publicerar på flera språk, så sök med termerna på flera språk, "
+        "t.ex. 'rättssäkerhet, legal certainty'. "
+        "TÄCKNING: sökningen omfattar bara det som synkats till cachen, och "
+        "DDK-filtret i konfigurationen kan utesluta hela ämnesområden; "
+        "publicera_lista_tidskrifter visar vilka tidskrifter som finns. "
+        "CITAT: fulltexten kapas vid max_tecken (standard 8 000). Ett kapat svar "
+        "anger anropet för att läsa vidare med fran_tecken. Citera aldrig ordagrant "
+        "ur ett kapat utdrag utan att ha läst hela passagen."
+    ),
+    version="2.1.0",
+    cache_hints=CACHE_HINTAR,
+)
 
 
 # ---------------------------------------------------------------------------
-# Verktygimplementationer
+# Returtyper
 # ---------------------------------------------------------------------------
 
+# Abstrakten i sökträffar kortas så att 50 träffar håller svaret litet.
+# Hela abstraktet finns i publicera_hamta_artikel.
+_ABSTRAKT_MAX_TECKEN = 300
 
-async def _lista_tidskrifter(conn, args: dict) -> list[TextContent]:
-    ddk_filter = args.get("ddk_filter", "").strip() or None
+
+class Tidskrift(TypedDict):
+    spec: str
+    namn: str
+    ddk_avdelning: str | None
+    ddk_kod: str | None
+    antal_cachade: int
+
+
+class Tidskriftslista(TypedDict):
+    antal: int
+    ddk_filter: list[str]
+    tidskrifter: list[Tidskrift]
+
+
+class Soktraff(TypedDict):
+    oai_id: str
+    spec: str
+    titel: str | None
+    forfattare: list[str]
+    publicerad: str | None
+    ddk_avdelning: str | None
+    doi: str | None
+    artikel_url: str | None
+    abstrakt: str | None
+    abstrakt_kapat: bool
+
+
+class Sokresultat(TypedDict):
+    sokterm: str
+    sokta_termer: list[str]
+    ddk_filter: list[str]
+    antal: int
+    fler_kan_finnas: bool
+    traffar: list[Soktraff]
+
+
+# ---------------------------------------------------------------------------
+# Verktyg
+# ---------------------------------------------------------------------------
+
+# publicera_lista_tidskrifter och publicera_sok returnerar typade svar: de
+# levererar identifierare (spec, oai_id, ddk_avdelning) som nästa anrop tar
+# som indata, och det kedjar säkrast som fält. publicera_hamta_artikel
+# returnerar markdown, eftersom artikeltexten i sig är produkten.
+
+
+@mcp.tool(title="Lista tidskrifter på KB Publicera", annotations=LASNING_DB)
+def publicera_lista_tidskrifter(
+    ddk_filter: Annotated[str, Field(description=(
+        "Filtrera på DDK-avdelning, t.ex. '340' för juridik. "
+        "Lämna tomt för alla konfigurerade avdelningar."
+    ))] = "",
+) -> Tidskriftslista:
+    """Listar alla indexerade tidskrifter på KB Publicera med DDK-avdelning och antal cachade artiklar. Använd för att ge en källöversikt eller för att hitta rätt tidskriftskod (spec) inför en artikelsökning."""
+    ddk = ddk_filter.strip()
+    aktiv_ddk = [ddk] if ddk else list(DDK_FILTER)
     t_tab = _prefix("tidskrift")
     a_tab = _prefix("artikel")
 
-    with _cursor(conn) as cur:
-        params: list = []
-        where_delar: list[str] = []
+    params: list = []
+    where_sql = ""
+    if aktiv_ddk:
+        if _ar_postgres():
+            where_sql = "WHERE t.ddk_avdelning = ANY(%s)"
+            params.append(aktiv_ddk)
+        else:
+            where_sql = f"WHERE t.ddk_avdelning IN ({','.join('?' * len(aktiv_ddk))})"
+            params.extend(aktiv_ddk)
+    nulls = "NULLS LAST" if _ar_postgres() else ""
 
-        if ddk_filter:
-            where_delar.append("t.ddk_avdelning = %s" if _ar_postgres() else "t.ddk_avdelning = ?")
-            params.append(ddk_filter)
-        elif DDK_FILTER:
-            if _ar_postgres():
-                where_delar.append("t.ddk_avdelning = ANY(%s)")
-                params.append(DDK_FILTER)
-            else:
-                placeholders = ",".join("?" * len(DDK_FILTER))
-                where_delar.append(f"t.ddk_avdelning IN ({placeholders})")
-                params.extend(DDK_FILTER)
-
-        where_sql = ("WHERE " + " AND ".join(where_delar)) if where_delar else ""
-        nulls = "NULLS LAST" if _ar_postgres() else ""
+    with _anslutning() as conn, _cursor(conn) as cur:
         cur.execute(f"""
             SELECT t.spec, t.namn, t.ddk_avdelning, t.ddk_kod,
                    COUNT(a.oai_id) AS antal_cachade
@@ -918,68 +915,66 @@ async def _lista_tidskrifter(conn, args: dict) -> list[TextContent]:
         """, params)
         rows = cur.fetchall()
 
-    if not rows:
-        return [TextContent(type="text", text="Inga tidskrifter hittades i databasen.")]
-
-    rader = [f"## Tidskrifter på KB Publicera ({len(rows)} st)\n"]
-    for r in rows:
-        avd = r["ddk_avdelning"] or "–"
-        kod = f" [{r['ddk_kod']}]" if r["ddk_kod"] else ""
-        rader.append(
-            f"**{r['namn']}** (`{r['spec']}`)\n"
-            f"  DDK {avd}{kod} | Cachade artiklar: {r['antal_cachade']}"
-        )
-
-    return [TextContent(type="text", text="\n\n".join(rader))]
+    tidskrifter: list[Tidskrift] = [
+        {
+            "spec": r["spec"],
+            "namn": r["namn"],
+            "ddk_avdelning": r["ddk_avdelning"],
+            "ddk_kod": r["ddk_kod"],
+            "antal_cachade": int(r["antal_cachade"] or 0),
+        }
+        for r in rows
+    ]
+    return {"antal": len(tidskrifter), "ddk_filter": aktiv_ddk, "tidskrifter": tidskrifter}
 
 
-async def _sok(conn, args: dict, extra_ddk: list[str] | None = None) -> list[TextContent]:
-    sokterm = args.get("sokterm", "").strip()
-    _ddk_arg = args.get("ddk_avdelning", "").strip()
-    # Stöder kommaseparerade koder: "340,350" → ["340", "350"]
-    ddk_avdelning_lista = [k.strip() for k in _ddk_arg.split(",") if k.strip()] if _ddk_arg else []
-    max_resultat = min(int(args.get("max_resultat", 10)), 50)
-
-    if not sokterm:
-        return [TextContent(type="text", text="Ange en sökterm.")]
+@mcp.tool(title="Sök artiklar på KB Publicera", annotations=LASNING_DB)
+def publicera_sok(
+    sokterm: Annotated[str, Field(description=(
+        "Sökterm eller kommaseparerad lista av termer. "
+        "Varje kommaavdelad term matchas med OR-logik — "
+        "t.ex. 'rättssäkerhet, legal certainty, Rechtssicherheit' "
+        "hittar artiklar som innehåller någon av termerna. "
+        "Ord inom en term matchas med AND."
+    ))],
+    ddk_avdelning: Annotated[str, Field(description=(
+        "Begränsa till en eller flera DDK-avdelningar, "
+        "kommaseparerade, t.ex. '340,350' eller '900'. "
+        "Lämna tomt för att söka i alla avdelningar."
+    ))] = "",
+    max_resultat: Annotated[int, Field(
+        description="Maximalt antal resultat (standard: 10, max: 50).",
+    )] = 10,
+) -> Sokresultat:
+    """Sökning i titlar och abstrakt för artiklar på KB Publicera. Söker i all cachad data. Returnerar träffar med titel, författare, år, tidskrift och abstrakt."""
+    sokterm = sokterm.strip()
+    # Kommatecken är det enda som delar söktermen i OR-grenar. Ord inom en
+    # gren matchas med AND. Att dela på mellanslag vore att bryta upp fraser
+    # ("legal certainty" -> "legal" OR "certainty"), vilket ger alldeles för
+    # breda träffar i en stor korpus.
+    sokterm_delar = [t.strip() for t in sokterm.split(",") if t.strip()]
+    if not sokterm_delar:
+        raise ToolError("Ange en sökterm.")
+    ddk_avdelning_lista = [k.strip() for k in ddk_avdelning.split(",") if k.strip()]
+    max_resultat = max(1, min(int(max_resultat), 50))
 
     a_tab = _prefix("artikel")
     t_tab = _prefix("tidskrift")
-    aktiv_ddk = extra_ddk or (ddk_avdelning_lista if ddk_avdelning_lista else DDK_FILTER or [])
+    aktiv_ddk = ddk_avdelning_lista or list(DDK_FILTER)
+    alla_termer = sokterm_delar + expandera_fraga(sokterm)
 
-    # Query-expansion: flerspråkiga ekvivalenter via valfritt LLM-anrop
-    extra_terms = expandera_fraga(sokterm)
-
-    # Dela upp söktermen i individuella OR-grenar:
-    # Kommaseparering är det enda sättet att dela upp i OR-grenar:
-    # - Kommaseparerat ("rättssäkerhet, legal certainty"): varje del OR:as,
-    #   ord inom en del matchas med AND ("legal certainty" → legal & certainty).
-    # - Inga kommatecken: hela strängen behandlas som en enda fras/term.
-    #   Splittning på mellanslag är avsiktligt UNDVIKT — det förstör fraser
-    #   ("legal certainty" → "legal" OR "certainty") och ger för breda träffar
-    #   i stora databaser. Skicka kommaseparerade termer för OR-logik.
-    if "," in sokterm:
-        sokterm_delar = [t.strip() for t in sokterm.split(",") if t.strip()]
-    else:
-        sokterm_delar = [sokterm.strip()]
-    alla_termer = sokterm_delar + extra_terms
-
-    with _cursor(conn) as cur:
+    with _anslutning() as conn, _cursor(conn) as cur:
         if _ar_postgres():
-            # DDK-filter med positional params
             ddk_sql = ""
             ddk_params: list = []
             if aktiv_ddk:
-                placeholders = ",".join(["%s"] * len(aktiv_ddk))
-                ddk_sql = f"AND t.ddk_avdelning IN ({placeholders})"
+                ddk_sql = f"AND t.ddk_avdelning IN ({','.join(['%s'] * len(aktiv_ddk))})"
                 ddk_params = list(aktiv_ddk)
 
-            # FTS med OR-logik mot fts_tsv (generated column, GIN-index används).
-            # 'simple' — blandspråkig korpus (sv + en), ingen stemming.
-            # fts_tsv GENERATED ALWAYS AS to_tsvector('simple', titel||abstrakt||amnesord)
+            # fts_tsv är en generated column med 'simple'-konfiguration:
+            # korpusen blandar svenska och engelska, så stemming för ett
+            # av språken skulle ge fel matchningar i det andra.
             fts_or_delar = " || ".join(["plainto_tsquery('simple', %s)"] * len(alla_termer))
-            fts_params = alla_termer  # för WHERE och ts_rank
-
             cur.execute(f"""
                 SELECT a.oai_id, a.spec, a.titel, a.forfattare, a.publicerad,
                        a.abstrakt, a.doi, a.artikel_url, t.ddk_avdelning,
@@ -990,9 +985,10 @@ async def _sok(conn, args: dict, extra_ddk: list[str] | None = None) -> list[Tex
                 {ddk_sql}
                 ORDER BY rank DESC
                 LIMIT %s
-            """, fts_params + fts_params + ddk_params + [max_resultat])
+            """, alla_termer + alla_termer + ddk_params + [max_resultat])
         else:
-            # SQLite — enkel LIKE-sökning med OR över alla termer
+            # SQLite-schemat har inget fulltextindex; LIKE med OR över
+            # termerna ger samma OR-semantik, men utan rangordning.
             like_delar = " OR ".join(
                 ["(lower(a.titel) LIKE lower(?) OR lower(a.abstrakt) LIKE lower(?))"]
                 * len(alla_termer)
@@ -1002,8 +998,7 @@ async def _sok(conn, args: dict, extra_ddk: list[str] | None = None) -> list[Tex
                 params_sq.extend([f"%{t}%", f"%{t}%"])
             ddk_sql = ""
             if aktiv_ddk:
-                placeholders = ",".join("?" * len(aktiv_ddk))
-                ddk_sql = f"AND t.ddk_avdelning IN ({placeholders})"
+                ddk_sql = f"AND t.ddk_avdelning IN ({','.join('?' * len(aktiv_ddk))})"
                 params_sq.extend(aktiv_ddk)
             params_sq.append(max_resultat)
             cur.execute(f"""
@@ -1018,86 +1013,111 @@ async def _sok(conn, args: dict, extra_ddk: list[str] | None = None) -> list[Tex
             """, params_sq)
         rows = cur.fetchall()
 
-    if not rows:
-        return [TextContent(
-            type="text",
-            text=f"Inga artiklar hittades för '{sokterm}' i de {len(alla_termer)} sökta termerna.",
-        )]
+    traffar: list[Soktraff] = []
+    for rad in rows:
+        r = _normalisera_rad(rad)
+        abstrakt = r["abstrakt"]
+        kapat = bool(abstrakt) and len(abstrakt) > _ABSTRAKT_MAX_TECKEN
+        traffar.append({
+            "oai_id": r["oai_id"],
+            "spec": r["spec"],
+            "titel": r["titel"],
+            "forfattare": list(r["forfattare"] or []),
+            # Postgres ger date, SQLite en ISO-sträng.
+            "publicerad": str(r["publicerad"]) if r["publicerad"] else None,
+            "ddk_avdelning": r["ddk_avdelning"],
+            "doi": r["doi"],
+            "artikel_url": r["artikel_url"],
+            "abstrakt": abstrakt[:_ABSTRAKT_MAX_TECKEN] + "…" if kapat else abstrakt,
+            "abstrakt_kapat": kapat,
+        })
 
-    rubrik = f"## Sökresultat: '{sokterm}' ({len(rows)} träffar)\n"
-    rader = [rubrik]
-    for r in rows:
-        r = _normalisera_rad(r)
-        forfattare = ", ".join(r["forfattare"] or []) or "Okänd"
-        ar = str(r["publicerad"] or "")[:4] or "?"
-        abstrakt = (r["abstrakt"] or "")[:300]
-        if len(r["abstrakt"] or "") > 300:
-            abstrakt += "…"
-        doi_rad = f"DOI: {r['doi']} | " if r["doi"] else ""
-        url_rad = f"[Länk]({r['artikel_url']})" if r["artikel_url"] else ""
-
-        rader.append(
-            f"### {r['titel'] or 'Utan titel'}\n"
-            f"*{forfattare}* ({ar}) — `{r['spec']}` | DDK {r['ddk_avdelning'] or '–'}\n"
-            f"{doi_rad}{url_rad}\n\n"
-            f"{abstrakt}\n\n"
-            f"`{r['oai_id']}`"
-        )
-
-    return [TextContent(type="text", text="\n\n---\n\n".join(rader))]
+    return {
+        "sokterm": sokterm,
+        "sokta_termer": alla_termer,
+        "ddk_filter": aktiv_ddk,
+        "antal": len(traffar),
+        # LIMIT gör att det verkliga antalet träffar är okänt när taket nås.
+        "fler_kan_finnas": len(traffar) >= max_resultat,
+        "traffar": traffar,
+    }
 
 
-async def _hamta_artikel(conn, args: dict) -> list[TextContent]:
-    oai_id = args.get("oai_id", "").strip()
-    spec = args.get("spec", "").strip()
-    max_tecken  = int(args.get("max_tecken", 8000) or 0)
-    fran_tecken = int(args.get("fran_tecken", 0) or 0)
+@mcp.tool(
+    title="Hämta artikel från KB Publicera",
+    annotations=LASNING_EXTERN,
+    structured_output=False,
+)
+def publicera_hamta_artikel(
+    oai_id: Annotated[str, Field(description=(
+        "Artikelns OAI-identifierare, "
+        "t.ex. 'oai:ojs.publicera.kb.se:article/17638'."
+    ))],
+    spec: Annotated[str, Field(description=(
+        "Tidskriftens spec-kod, t.ex. 'ejels' eller 'sjpa'. "
+        "Krävs om artikeln inte finns i cachen."
+    ))] = "",
+    max_tecken: Annotated[int, Field(description=(
+        "Teckentak för fulltexten (standard 8 000, 0 = hela artikeln). "
+        "Höj taket eller använd fran_tecken för att läsa vidare i "
+        "längre artiklar."
+    ))] = 8000,
+    fran_tecken: Annotated[int, Field(
+        description="Börja fulltexten vid denna teckenposition — för att läsa vidare.",
+    )] = 0,
+) -> str:
+    """Hämtar fullständig metadata och fulltext för en specifik artikel. Laddar ned och konverterar från bästa tillgängliga format i prioritetsordning: XML > HTML > EPUB > PDF. Resultatet cachelagras i den lokala databasen. Kräver oai_id; ange även spec om artikeln inte redan finns i cachen."""
+    oai_id = oai_id.strip()
+    spec = spec.strip()
+    max_tecken = max(0, int(max_tecken or 0))
+    fran_tecken = max(0, int(fran_tecken or 0))
 
     if not oai_id:
-        return [TextContent(type="text", text="Ange ett oai_id.")]
+        raise ToolError("Ange ett oai_id.")
 
-    # 1. Kolla cache
-    artikel = hamta_cachad_artikel(conn, oai_id)
+    with _anslutning() as conn:
+        artikel = hamta_cachad_artikel(conn, oai_id)
 
-    # 2. Hämta från OAI-PMH om artikeln saknas
-    if not artikel:
-        if not spec:
-            return [TextContent(
-                type="text",
-                text=(
-                    f"Artikeln `{oai_id}` finns inte i cachen. "
-                    "Ange `spec` (tidskriftskoden, t.ex. 'ejels') för att hämta den."
-                ),
-            )]
-        ny = hamta_artikel_fran_oai(spec, oai_id)
-        if not ny:
-            return [TextContent(
-                type="text",
-                text=f"Kunde inte hämta `{oai_id}` från OAI-PMH för tidskrift '{spec}'.",
-            )]
-        if not ny.get("spec"):
-            ny["spec"] = spec
-        spara_artikel(conn, ny)
-        artikel = hamta_cachad_artikel(conn, oai_id) or ny
+        if not artikel:
+            if not spec:
+                raise ToolError(
+                    f"Artikeln {oai_id} finns inte i cachen. Ange spec "
+                    "(tidskriftskoden, t.ex. 'ejels') för att hämta den från "
+                    "Publicera. Koden finns i publicera_sok och "
+                    "publicera_lista_tidskrifter."
+                )
+            ny = hamta_artikel_fran_oai(spec, oai_id)
+            if not ny:
+                raise ToolError(
+                    f"Kunde inte hämta {oai_id} via OAI-PMH för tidskriften "
+                    f"'{spec}'. Kontrollera att oai_id och spec hör ihop."
+                )
+            if not ny.get("spec"):
+                ny["spec"] = spec
+            spara_artikel(conn, ny)
+            artikel = hamta_cachad_artikel(conn, oai_id) or ny
 
-    # 3. Hämta fulltext om den saknas
-    fulltext = artikel.get("fulltext")
-    fulltext_format = artikel.get("fulltext_format")
+        fulltext = artikel.get("fulltext")
+        fulltext_format = artikel.get("fulltext_format")
+        if not fulltext:
+            resultat = hamta_fulltext(artikel)
+            if resultat:
+                fulltext, fulltext_format = resultat
+                spara_fulltext(conn, oai_id, fulltext, fulltext_format)
 
-    if not fulltext:
-        result = hamta_fulltext(artikel)
-        if result:
-            fulltext, fulltext_format = result
-            spara_fulltext(conn, oai_id, fulltext, fulltext_format)
+    if fulltext and fran_tecken and fran_tecken >= len(fulltext):
+        raise ToolError(
+            f"fran_tecken={fran_tecken} ligger bortom fulltextens slut "
+            f"({len(fulltext):,} tecken)."
+        )
 
-    # 4. Bygg svar
     forfattare = ", ".join(artikel.get("forfattare") or []) or "Okänd"
     ar = str(artikel.get("publicerad") or "")[:4] or "?"
 
     delar = [
         f"## {artikel.get('titel') or 'Utan titel'}",
         f"**Författare:** {forfattare}",
-        f"**År:** {ar} | **Tidskrift:** `{artikel.get('spec', '–')}`",
+        f"**År:** {ar} | **Tidskrift:** `{artikel.get('spec') or '–'}`",
     ]
     if artikel.get("doi"):
         delar.append(f"**DOI:** {artikel['doi']}")
@@ -1111,9 +1131,9 @@ async def _hamta_artikel(conn, args: dict) -> list[TextContent]:
         delar.append(f"\n### Abstrakt\n{artikel['abstrakt']}")
 
     if fulltext:
-        # Trunkeringen markeras och pekar ut vägen vidare — tidigare angavs bara
-        # att texten var kapad, utan något sätt att nå resten.
-        if max_tecken and max_tecken > 0 and len(fulltext) > fran_tecken + max_tecken:
+        # Ett kapat svar anger alltid intervallet och det färdiga anropet
+        # för att läsa vidare, så att resten av artikeln går att nå.
+        if max_tecken and len(fulltext) > fran_tecken + max_tecken:
             visning = fulltext[fran_tecken:fran_tecken + max_tecken]
             brytpunkt = max(visning.rfind(" "), visning.rfind("\n"))
             if brytpunkt > max_tecken * 0.6:
@@ -1131,8 +1151,7 @@ async def _hamta_artikel(conn, args: dict) -> list[TextContent]:
     else:
         delar.append("\n*Fulltext kunde inte hämtas för denna artikel.*")
 
-    return [TextContent(type="text", text="\n\n".join(delar))]
-
+    return "\n\n".join(delar)
 
 
 # ---------------------------------------------------------------------------
@@ -1140,29 +1159,16 @@ async def _hamta_artikel(conn, args: dict) -> list[TextContent]:
 # ---------------------------------------------------------------------------
 
 
-async def main() -> None:
-    # Schema-init vid uppstart — try/except så servern stannar kvar i Claude Desktop
-    # även om databasen är tillfälligt nere när Claude startar.
+def initiera_schema() -> None:
+    """Skapar och migrerar schemat. Körs vid uppstart i båda transportlägena."""
+    conn = _hamta_db()
     try:
-        conn = _hamta_db()
-        try:
-            ensure_schema(conn)
-        finally:
-            conn.close()
-    except Exception as exc:
-        log.warning(
-            "Schema-init misslyckades vid uppstart (databasen nere?): %s — "
-            "servern är kvar men verktygsanrop kan misslyckas tills databasen är tillgänglig.",
-            exc,
-        )
-
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            server.create_initialization_options(),
-        )
+        ensure_schema(conn)
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # starta() fångar ett misslyckat initiera_schema(), så att servern står
+    # kvar i MCP-klienten även när databasen är nere vid uppstart.
+    starta(mcp, standardport=8012, initiera=initiera_schema)
