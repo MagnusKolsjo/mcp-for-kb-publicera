@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -65,6 +66,79 @@ RELEVANSREGISTER: dict[str, tuple[int, str]] = {
 }
 
 
+# --- HTTP och botskydd -------------------------------------------------------
+# Samma logik som i mcp_server.py. Skripten körs fristående och importerar
+# inte servern, därför en egen kopia.
+
+# Publicera har botskyddet Anubis framför sajten. Det släpper igenom en ärlig,
+# identifierbar klient men utmanar webbläsarlika User-Agents, så strängen
+# nedan ska förbli projektets egen och aldrig efterlikna en webbläsare.
+PUBLICERA_USER_AGENT = (
+    "mcp-for-kb-publicera/1.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"
+)
+
+
+class PubliceraFel(Exception):
+    """Publicera kunde inte nås eller svarade med något oväntat."""
+
+
+class BotskyddFel(Exception):
+    """
+    Publicera svarade med botskyddet Anubis i stället för OAI-PMH-XML.
+
+    Övriga anrop i samma körning möts av samma kontroll, så anroparen ska
+    avbryta i stället för att fortsätta med nästa sida eller tidskrift.
+    """
+
+    def __init__(self, url: str):
+        super().__init__(f"Anubis botskydd svarade för {url}")
+        self.url = url
+
+
+# Markörer som bara finns på Anubis egna sidor: de inbäddade JSON-blocken och
+# sökvägen till dess statiska filer.
+_ANUBIS_MARKORER = (b"anubis_challenge", b"anubis_version", b"/.within.website/")
+
+
+def _ar_anubis(innehall: bytes) -> bool:
+    """Sant om innehållet är en HTML-sida från Anubis och inte källans eget svar."""
+    borjan = innehall[:512].lstrip().lower()
+    if not (borjan.startswith(b"<!doctype html") or borjan.startswith(b"<html")):
+        return False
+    return any(markor in innehall for markor in _ANUBIS_MARKORER)
+
+
+def _hamta_oai(url: str) -> ET.Element:
+    """
+    Hämtar och tolkar ett OAI-PMH-svar med projektets User-Agent.
+
+    Kastar BotskyddFel när Anubis svarar i stället för OAI-servern, och
+    PubliceraFel vid nätverksfel, HTTP-fel och svar som inte är XML.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": PUBLICERA_USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=PUBLICERA_TIMEOUT) as resp:
+            innehall = resp.read()
+    except urllib.error.HTTPError as fel:
+        # Anubis kan svara med en felkod; sidan i svaret avgör om det är
+        # botskyddet eller OAI-servern själv som sa nej.
+        try:
+            kropp = fel.read()
+        except Exception:
+            kropp = b""
+        if _ar_anubis(kropp):
+            raise BotskyddFel(url) from fel
+        raise PubliceraFel(f"HTTP {fel.code} för {url}") from fel
+    except (urllib.error.URLError, OSError) as fel:
+        raise PubliceraFel(f"{url} svarar inte ({fel})") from fel
+    if _ar_anubis(innehall):
+        raise BotskyddFel(url)
+    try:
+        return ET.fromstring(innehall)
+    except ET.ParseError as fel:
+        raise PubliceraFel(f"svaret från {url} är inte OAI-PMH-XML") from fel
+
+
 # --- OAI-PMH-funktioner ------------------------------------------------------
 
 def hamta_element_text(elem, tag: str, ns: str = NS_OAI) -> str:
@@ -78,6 +152,8 @@ def hamta_alla_sets(endpoint: str) -> list[dict]:
     Hämtar alla set från OAI-PMH ListSets med paginering via resumptionToken.
     Returnerar en lista med dicts: {spec, namn}.
     Filtrerar bort undersektioner (spec innehåller kolon).
+    Kastar PubliceraFel eller BotskyddFel om någon sida inte kan hämtas: en
+    ofullständig lista får inte skriva över tidskrifter.json eller databasen.
     """
     alla = []
     url = f"{endpoint}?verb=ListSets"
@@ -85,12 +161,7 @@ def hamta_alla_sets(endpoint: str) -> list[dict]:
 
     while url:
         print(f"  Hämtar sida {sida}...", end=" ", flush=True)
-        try:
-            with urllib.request.urlopen(url, timeout=PUBLICERA_TIMEOUT) as resp:
-                root = ET.fromstring(resp.read())
-        except Exception as fel:
-            print(f"FEL: {fel}")
-            break
+        root = _hamta_oai(url)
 
         sets = root.findall(f".//{{{NS_OAI}}}set")
         for s in sets:
@@ -115,7 +186,8 @@ def hamta_alla_sets(endpoint: str) -> list[dict]:
 def hamta_antal_poster(spec: str, endpoint_bas: str) -> int | None:
     """
     Hämtar antalet poster i en tidskrift via ListIdentifiers.
-    Returnerar completeListSize om tillgänglig, annars räknar headers.
+    Returnerar completeListSize om tillgänglig, annars räknar headers, och
+    None om tidskriften inte kan läsas. BotskyddFel släpps igenom.
     """
     # Enskild tidskrifts OAI-endpoint
     tidskrift_endpoint = endpoint_bas.replace("/index/oai", f"/{spec}/oai")
@@ -127,14 +199,14 @@ def hamta_antal_poster(spec: str, endpoint_bas: str) -> int | None:
         f"?verb=ListIdentifiers&metadataPrefix=oai_dc"
     )
     try:
-        with urllib.request.urlopen(url, timeout=PUBLICERA_TIMEOUT) as resp:
-            root = ET.fromstring(resp.read())
+        root = _hamta_oai(url)
         token = root.find(f".//{{{NS_OAI}}}resumptionToken")
         if token is not None and token.get("completeListSize"):
             return int(token.get("completeListSize"))
         headers = root.findall(f".//{{{NS_OAI}}}header")
         return len(headers)
-    except Exception:
+    except PubliceraFel as fel:
+        print(f"   FEL {spec}: {fel}")
         return None
 
 
@@ -223,7 +295,11 @@ def main() -> None:
     print("=" * 65)
 
     print(f"\n1. Hämtar alla sets från {PUBLICERA_ENDPOINT} ...")
-    tidskrifter = hamta_alla_sets(PUBLICERA_ENDPOINT)
+    try:
+        tidskrifter = hamta_alla_sets(PUBLICERA_ENDPOINT)
+    except (PubliceraFel, BotskyddFel) as fel:
+        print(f"\nFEL: {fel}")
+        sys.exit("Inventeringen avbryts; tidskrifter.json och databasen lämnas orörda.")
     print(f"   Hittade {len(tidskrifter)} top-level tidskrifter\n")
 
     # Slå upp relevans och ämnesområde
@@ -239,7 +315,10 @@ def main() -> None:
         relevanta = [t for t in tidskrifter if t["relevans"] <= 2] \
             if args.bara_relevanta else tidskrifter
         for t in relevanta:
-            antal = hamta_antal_poster(t["spec"], PUBLICERA_ENDPOINT)
+            try:
+                antal = hamta_antal_poster(t["spec"], PUBLICERA_ENDPOINT)
+            except BotskyddFel as fel:
+                sys.exit(f"FEL: {fel}. Inventeringen avbryts; inget har sparats.")
             t["antal_poster"] = antal
             status = str(antal) if antal is not None else "?"
             print(f"   {t['spec']:<20} {status}")

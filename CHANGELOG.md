@@ -44,6 +44,18 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
   projektets egen.
 - OAI-PMH GetRecord skiljer nu på en post som inte finns (`idDoesNotExist`),
   HTTP-fel och svar som inte är XML; tidigare gav alla samma meddelande.
+- **Synken flyttade fram checkpointen även när hämtningen felat.** När en sida
+  i `02_synka_metadata.py` inte kunde hämtas avbröts tidskriften, men
+  `senast_synkad` sattes ändå till nu, så poster från perioden med fel kom
+  aldrig med i senare inkrementella körningar. Checkpointen flyttas nu bara
+  fram när hela perioden hämtats utan fel, och sätts till synkens starttid;
+  vid fel markeras tidskriften med `status = 'fel'` och skriptet avslutar med
+  kod 1. Den som kört inkrementella synkar under perioder med fel bör köra
+  `02_synka_metadata.py --force` en gång.
+- Synkskripten (`01_inventera_tidskrifter.py`, `02_synka_metadata.py`) skickar
+  projektets User-Agent och känner igen Anubis. En utmaningssida avbryter
+  körningen i stället för att tolkas som ett parse-fel, och inventeringen
+  skriver inte över `tidskrifter.json` eller databasen med en ofullständig lista.
 - `max_resultat` under 1 gav en ogiltig `LIMIT`; värdet begränsas nu till 1–50.
 - `fran_tecken` bortom fulltextens slut gav en tom fulltext utan förklaring.
 

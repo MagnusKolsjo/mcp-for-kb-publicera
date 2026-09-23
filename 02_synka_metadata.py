@@ -31,6 +31,7 @@ import platform
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -94,6 +95,79 @@ RELEVANTA_TIDSKRIFTER: list[tuple[str, str, int, str]] = [
     ("opuscula",   "Opuscula. Annual of the Swedish Institutes at Athens and Rome",       2, "930"),
     ("shs",        "Släkthistoriska Studier",                                             2, "920"),
 ]
+
+
+# --- HTTP och botskydd -------------------------------------------------------
+# Samma logik som i mcp_server.py. Skripten körs fristående och importerar
+# inte servern, därför en egen kopia.
+
+# Publicera har botskyddet Anubis framför sajten. Det släpper igenom en ärlig,
+# identifierbar klient men utmanar webbläsarlika User-Agents, så strängen
+# nedan ska förbli projektets egen och aldrig efterlikna en webbläsare.
+PUBLICERA_USER_AGENT = (
+    "mcp-for-kb-publicera/1.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"
+)
+
+
+class PubliceraFel(Exception):
+    """Publicera kunde inte nås eller svarade med något oväntat."""
+
+
+class BotskyddFel(Exception):
+    """
+    Publicera svarade med botskyddet Anubis i stället för OAI-PMH-XML.
+
+    Övriga anrop i samma körning möts av samma kontroll, så anroparen ska
+    avbryta i stället för att fortsätta med nästa sida eller tidskrift.
+    """
+
+    def __init__(self, url: str):
+        super().__init__(f"Anubis botskydd svarade för {url}")
+        self.url = url
+
+
+# Markörer som bara finns på Anubis egna sidor: de inbäddade JSON-blocken och
+# sökvägen till dess statiska filer.
+_ANUBIS_MARKORER = (b"anubis_challenge", b"anubis_version", b"/.within.website/")
+
+
+def _ar_anubis(innehall: bytes) -> bool:
+    """Sant om innehållet är en HTML-sida från Anubis och inte källans eget svar."""
+    borjan = innehall[:512].lstrip().lower()
+    if not (borjan.startswith(b"<!doctype html") or borjan.startswith(b"<html")):
+        return False
+    return any(markor in innehall for markor in _ANUBIS_MARKORER)
+
+
+def _hamta_oai(url: str) -> ET.Element:
+    """
+    Hämtar och tolkar ett OAI-PMH-svar med projektets User-Agent.
+
+    Kastar BotskyddFel när Anubis svarar i stället för OAI-servern, och
+    PubliceraFel vid nätverksfel, HTTP-fel och svar som inte är XML.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": PUBLICERA_USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=PUBLICERA_TIMEOUT) as resp:
+            innehall = resp.read()
+    except urllib.error.HTTPError as fel:
+        # Anubis kan svara med en felkod; sidan i svaret avgör om det är
+        # botskyddet eller OAI-servern själv som sa nej.
+        try:
+            kropp = fel.read()
+        except Exception:
+            kropp = b""
+        if _ar_anubis(kropp):
+            raise BotskyddFel(url) from fel
+        raise PubliceraFel(f"HTTP {fel.code} för {url}") from fel
+    except (urllib.error.URLError, OSError) as fel:
+        raise PubliceraFel(f"{url} svarar inte ({fel})") from fel
+    if _ar_anubis(innehall):
+        raise BotskyddFel(url)
+    try:
+        return ET.fromstring(innehall)
+    except ET.ParseError as fel:
+        raise PubliceraFel(f"svaret från {url} är inte OAI-PMH-XML") from fel
 
 
 # --- Databashjälpare ---------------------------------------------------------
@@ -288,18 +362,39 @@ def hamta_senast_synkad(kon, spec: str) -> str | None:
     return None
 
 
-def uppdatera_sync_status(kon, spec: str, antal: int) -> None:
-    """Uppdaterar sync_status med nuvarande tidsstämpel och antal poster."""
+def uppdatera_sync_status(kon, spec: str, antal: int, synk_start: datetime) -> None:
+    """
+    Flyttar fram checkpointen efter en synk där alla sidor hämtats utan fel.
+
+    Checkpointen blir synkens starttid, inte sluttiden: poster som ändras
+    medan synken pågår kommer då med nästa gång.
+    """
     with kon:
         with kon.cursor() as cur:
             cur.execute("""
                 INSERT INTO publicera_kb.sync_status (spec, senast_synkad, antal_poster)
-                VALUES (%s, NOW(), %s)
+                VALUES (%s, %s, %s)
                 ON CONFLICT (spec) DO UPDATE SET
-                    senast_synkad = NOW(),
+                    senast_synkad = EXCLUDED.senast_synkad,
                     antal_poster  = EXCLUDED.antal_poster,
                     status        = 'klar'
-            """, (spec, antal))
+            """, (spec, synk_start, antal))
+
+
+def markera_sync_fel(kon, spec: str) -> None:
+    """
+    Markerar att senaste synken felade, utan att röra checkpointen.
+
+    Nästa inkrementella körning börjar därmed från samma datum som den
+    misslyckade, så att poster från perioden med fel hämtas då.
+    """
+    with kon:
+        with kon.cursor() as cur:
+            cur.execute("""
+                INSERT INTO publicera_kb.sync_status (spec, status)
+                VALUES (%s, 'fel')
+                ON CONFLICT (spec) DO UPDATE SET status = 'fel'
+            """, (spec,))
 
 
 # --- OAI-PMH-parsning --------------------------------------------------------
@@ -465,10 +560,14 @@ def upsert_poster(kon, poster: list[dict]) -> int:
 
 # --- Synk-logik --------------------------------------------------------------
 
-def synka_tidskrift(kon, spec: str, namn: str, fran_datum: str | None) -> int:
+def synka_tidskrift(kon, spec: str, namn: str, fran_datum: str | None) -> tuple[int, bool]:
     """
-    Synkar metadata för en tidskrift. Returnerar antal upsertade poster.
+    Synkar metadata för en tidskrift.
+
+    Returnerar (antal upsertade poster, om hela perioden hämtades utan fel).
     fran_datum: ISO-datum (YYYY-MM-DD) för inkrementell synk, eller None för full.
+    Kastar BotskyddFel om Anubis svarar; övriga tidskrifter skulle mötas av
+    samma kontroll, så anroparen avbryter hela körningen.
     """
     bas_url = f"https://publicera.kb.se/{spec}/oai?verb=ListRecords&metadataPrefix=oai_dc"
     if fran_datum:
@@ -483,21 +582,21 @@ def synka_tidskrift(kon, spec: str, namn: str, fran_datum: str | None) -> int:
 
     while url:
         try:
-            with urllib.request.urlopen(url, timeout=PUBLICERA_TIMEOUT) as resp:
-                root = ET.fromstring(resp.read())
-        except Exception as fel:
+            root = _hamta_oai(url)
+        except PubliceraFel as fel:
             print(f"  FEL sida {sida}: {fel}")
-            break
+            return totalt, False
 
-        # Kontrollera OAI-PMH-fel (t.ex. noRecordsMatch)
+        # noRecordsMatch betyder att inget ändrats sedan fran_datum, och är
+        # ett lyckat utfall. Alla andra OAI-PMH-fel lämnar perioden ofullständig.
         fel_elem = root.find(f".//{{{NS_OAI}}}error")
         if fel_elem is not None:
             kod = fel_elem.get("code", "")
             if kod == "noRecordsMatch":
                 print(f"  Inga nya poster sedan {fran_datum}")
-            else:
-                print(f"  OAI-PMH-fel: {kod} — {fel_elem.text}")
-            break
+                return totalt, True
+            print(f"  OAI-PMH-fel: {kod} — {fel_elem.text}")
+            return totalt, False
 
         records = root.findall(f".//{{{NS_OAI}}}record")
         if not records:
@@ -531,7 +630,7 @@ def synka_tidskrift(kon, spec: str, namn: str, fran_datum: str | None) -> int:
         else:
             url = None
 
-    return totalt
+    return totalt, True
 
 
 # --- Schemaläggning ----------------------------------------------------------
@@ -631,7 +730,7 @@ def installera_schema(script_sokvag: str) -> None:
 
 # --- Huvud -------------------------------------------------------------------
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(
         description="Synkar metadata från KB Publicera till PostgreSQL via OAI-PMH"
     )
@@ -654,7 +753,7 @@ def main() -> None:
 
     if args.installera_schema:
         installera_schema(__file__)
-        return
+        return 0
 
     print("=" * 65)
     print("Synkar KB Publicera-metadata till PostgreSQL")
@@ -683,19 +782,38 @@ def main() -> None:
     print(f"\nSynkar {len(att_synka)} tidskrift(er)\n")
 
     totalt_alla = 0
+    misslyckade: list[str] = []
     for spec, namn in att_synka:
         print(f"[{spec}] {namn}")
 
         fran_datum = None if args.force else hamta_senast_synkad(kon, spec)
-        antal = synka_tidskrift(kon, spec, namn, fran_datum)
-        uppdatera_sync_status(kon, spec, antal)
+        synk_start = datetime.now(timezone.utc)
+        try:
+            antal, lyckad = synka_tidskrift(kon, spec, namn, fran_datum)
+        except BotskyddFel as fel:
+            print(f"  FEL: {fel}. Synken avbryts; fler anrop möts av samma kontroll.")
+            markera_sync_fel(kon, spec)
+            misslyckade.append(spec)
+            break
         totalt_alla += antal
-        print(f"  → {antal} poster klara\n")
+        if lyckad:
+            uppdatera_sync_status(kon, spec, antal, synk_start)
+            print(f"  → {antal} poster klara\n")
+        else:
+            # Checkpointen står kvar, så att nästa körning hämtar om perioden.
+            markera_sync_fel(kon, spec)
+            misslyckade.append(spec)
+            print(f"  → {antal} poster sparade, men synken ofullständig; "
+                  f"checkpointen flyttas inte fram\n")
         time.sleep(PUBLICERA_PAUS)
 
     kon.close()
     print(f"Synk klar. Totalt {totalt_alla} poster upsertade.")
+    if misslyckade:
+        print(f"Ofullständig synk för: {', '.join(misslyckade)}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
