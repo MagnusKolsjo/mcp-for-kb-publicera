@@ -5,6 +5,50 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Ändrat
+
+- **Brytande: kräver `mcp` 2.x** (`mcp>=2.0,<3`). Servern bygger på `MCPServer`
+  i stället för lågnivå-`Server`. Verktygsnamn, parametrar och beskrivningar
+  är oförändrade.
+- **Brytande: `publicera_lista_tidskrifter` och `publicera_sok` returnerar
+  strukturerade svar** (`structuredContent` med utdataschema) i stället för
+  markdown. Sökträffarna bär `oai_id` och `spec` som fält för kedjning till
+  `publicera_hamta_artikel`, `fler_kan_finnas` när taket `max_resultat` nås
+  och `abstrakt_kapat` när abstraktet kortats. `publicera_hamta_artikel`
+  returnerar fortfarande markdown.
+- **Brytande: förväntade fel är verktygsfel.** Tom sökterm, okänt `oai_id`
+  utan `spec`, en artikel som inte finns hos Publicera, en databas som inte
+  svarar och botskyddet returneras med `isError` och ett förklarande
+  meddelande, i stället för som vanlig text.
+- Verktygen är synkrona och körs på arbetstrådar. Tidigare körde de
+  blockerande nätverks- och databasanrop direkt i händelseloopen.
+
+### Tillagt
+
+- **http-transport** (Streamable HTTP) via `MCP_TRANSPORT=http`, standardport
+  8012. **Brytande för den som sätter upp http:** läget kräver `MCP_API_KEY`
+  och startar inte utan nyckel.
+- Titel och annotationer på alla verktyg, serverinstruktioner,
+  versionsnummer och cachningshintar för verktygslistan.
+- **Igenkänning av botskyddet Anubis.** En utmaningssida där OAI-PMH-XML,
+  artikelsida eller fulltext väntades ger ett verktygsfel som säger att
+  botskyddet stoppade anropet.
+
+### Rättat
+
+- En Anubis-utmaning på en HTML-galley kunde cachas som artikelns fulltext,
+  och en utmaning på landningssidan såg ut som en artikel utan fulltext.
+- OAI-PMH GetRecord skickade urllibs standard-User-Agent i stället för
+  projektets egen.
+- OAI-PMH GetRecord skiljer nu på en post som inte finns (`idDoesNotExist`),
+  HTTP-fel och svar som inte är XML; tidigare gav alla samma meddelande.
+- `max_resultat` under 1 gav en ogiltig `LIMIT`; värdet begränsas nu till 1–50.
+- `fran_tecken` bortom fulltextens slut gav en tom fulltext utan förklaring.
+
+---
+
 ## [2.1.0] — 2026-08-10
 
 ### Tillagt

@@ -10,9 +10,22 @@ Servern exponerar tre verktyg:
 - **publicera_sok** — fritextsökning i titlar och abstrakt för cachade artiklar
 - **publicera_hamta_artikel** — hämtar fullständig metadata och fulltext för en specifik artikel on demand (XML > HTML > EPUB > PDF)
 
+Kedjan är lista → sök → hämta: `publicera_sok` returnerar `oai_id` och `spec` för varje träff, och det är precis de två värden `publicera_hamta_artikel` tar.
+
+### Svarsformat
+
+| Verktyg | Svar | Varför |
+|---|---|---|
+| `publicera_lista_tidskrifter` | Strukturerat (`antal`, `ddk_filter`, `tidskrifter[]` med `spec`, `namn`, `ddk_avdelning`, `ddk_kod`, `antal_cachade`) | Svaret är data som nästa anrop bygger på: `spec` och `ddk_avdelning`. |
+| `publicera_sok` | Strukturerat (`sokterm`, `sokta_termer`, `ddk_filter`, `antal`, `fler_kan_finnas`, `traffar[]`) | Varje träff bär `oai_id` och `spec` som fält, så att hämtningen kan kedjas utan att tolka text. Abstrakten kortas till 300 tecken och markeras med `abstrakt_kapat`. |
+| `publicera_hamta_artikel` | Markdown | Artikeltexten är själva produkten. |
+
+Förväntade fel, som ett okänt `oai_id` eller en databas som inte svarar, returneras som verktygsfel (`isError`) med ett meddelande som säger vad som gick fel och vad man kan göra.
+
 ## Förutsättningar
 
 - Python 3.11 eller senare
+- Python-paketet `mcp` 2.x (`mcp>=2.0,<3`, installeras via `requirements.txt`)
 - PostgreSQL 14 eller senare (med pgvector om vektorsökning önskas) eller SQLite 3.35+
 - Nätverksåtkomst till `publicera.kb.se`
 
@@ -26,6 +39,22 @@ python3 01_inventera_tidskrifter.py --spara-db
 python3 02_synka_metadata.py
 python3 mcp_server.py
 ```
+
+## Transport: stdio eller http
+
+Transporten väljs med `MCP_TRANSPORT` i `.env`.
+
+- **stdio** — MCP-klienten startar servern som en lokal process. Se `claude_desktop_config_snippet.json`.
+- **http** — servern körs som en långlivad process med Streamable HTTP på `http://<MCP_HOST>:<MCP_PORT>/mcp` och kan delas av flera klienter, t.ex. bakom en reverse proxy.
+
+```env
+MCP_TRANSPORT=http
+MCP_HOST=127.0.0.1
+MCP_PORT=8012
+MCP_API_KEY=<API_NYCKEL>
+```
+
+Standardporten är 8012. http-läget kräver `MCP_API_KEY`: utan nyckel avbryts uppstarten med exitkod 2 i stället för att servern startar oskyddad. Klienten skickar nyckeln som `Authorization: Bearer <API_NYCKEL>`; ett anrop utan header får 401 och ett med fel nyckel 403. Generera en nyckel med `python3 -c "import secrets; print(secrets.token_hex(32))"`.
 
 ## Konfiguration
 
@@ -157,6 +186,10 @@ ett ord.
 
 **Vid ordagranna citat:** citera aldrig ur ett svar som är markerat som kapat.
 Läs vidare med `fran_tecken` tills hela passagen är hämtad.
+
+## Botskydd hos Publicera
+
+publicera.kb.se skyddas av botskyddet Anubis. Servern identifierar sig med en egen User-Agent (`mcp-for-kb-publicera/…`), som Anubis släpper igenom; en webbläsarlik User-Agent stoppas däremot. Om Anubis ändå svarar med en utmaningssida i stället för OAI-PMH-XML, artikelsida eller fulltext, svarar `publicera_hamta_artikel` med ett verktygsfel som säger att botskyddet stoppade anropet. Utmaningssidan cachas aldrig som fulltext.
 
 ## Licens
 
