@@ -22,6 +22,7 @@ import re
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -536,9 +537,12 @@ def hamta_artikel_fran_oai(spec: str, oai_id: str) -> dict | None:
     BotskyddFel om Anubis svarar i stället för OAI-servern, och
     PubliceraFel vid övriga fel.
     """
+    # oai_id kommer från anroparen; kodas så att tecken som & och # inte
+    # kan bryta upp eller förlänga frågesträngen.
     url = (
-        f"{PUBLICERA_BASE}/{spec}/oai"
-        f"?verb=GetRecord&metadataPrefix=oai_dc&identifier={oai_id}"
+        f"{PUBLICERA_BASE}/{urllib.parse.quote(spec, safe='')}/oai"
+        f"?verb=GetRecord&metadataPrefix=oai_dc"
+        f"&identifier={urllib.parse.quote(oai_id, safe='')}"
     )
     innehall = _http_get(url)
     try:

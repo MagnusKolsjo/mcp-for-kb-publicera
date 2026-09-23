@@ -60,6 +60,8 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
   saknades. Svaret anger nu orsaken: artikelsidan eller fulltexten svarade
   inte (med HTTP-status eller nätverksfel), sidan länkar inte till någon
   fulltext, formatet kan inte textextraheras eller extraktionen gav ingen text.
+- `oai_id` och `spec` URL-kodas i OAI-PMH GetRecord, så att tecken som `&`
+  och `#` inte kan förändra frågan.
 - `max_resultat` under 1 gav en ogiltig `LIMIT`; värdet begränsas nu till 1–50.
 - `fran_tecken` bortom fulltextens slut gav en tom fulltext utan förklaring.
 
