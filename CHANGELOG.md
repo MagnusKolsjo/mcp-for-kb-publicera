@@ -56,6 +56,10 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
   projektets User-Agent och känner igen Anubis. En utmaningssida avbryter
   körningen i stället för att tolkas som ett parse-fel, och inventeringen
   skriver inte över `tidskrifter.json` eller databasen med en ofullständig lista.
+- När fulltexten inte kunde hämtas sa `publicera_hamta_artikel` bara att den
+  saknades. Svaret anger nu orsaken: artikelsidan eller fulltexten svarade
+  inte (med HTTP-status eller nätverksfel), sidan länkar inte till någon
+  fulltext, formatet kan inte textextraheras eller extraktionen gav ingen text.
 - `max_resultat` under 1 gav en ogiltig `LIMIT`; värdet begränsas nu till 1–50.
 - `fran_tecken` bortom fulltextens slut gav en tom fulltext utan förklaring.
 

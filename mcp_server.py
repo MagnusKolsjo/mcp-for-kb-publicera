@@ -648,15 +648,11 @@ def hamta_galley_urls(landningssida_url: str) -> dict[str, str]:
     """
     Hämtar galley-URL:er från artikelns landningssida.
     OJS exponerar galleys som <a class="obj_galley_link ..."> i HTML:en.
-    Returnerar {content_type: download_url}, tomt om sidan inte kan hämtas.
-    BotskyddFel släpps igenom: en utmaningssida saknar galley-länkar och
-    skulle annars se ut som en artikel utan fulltext.
+    Returnerar {content_type: download_url}. Kastar PubliceraFel om sidan
+    inte kan hämtas och BotskyddFel om Anubis svarar: en utmaningssida saknar
+    galley-länkar och skulle annars se ut som en artikel utan fulltext.
     """
-    try:
-        content = _http_get(landningssida_url)
-    except PubliceraFel as fel:
-        log.warning("Landningssidan kunde inte hämtas: %s", fel)
-        return {}
+    content = _http_get(landningssida_url)
 
     html = content.decode("utf-8", errors="replace")
 
@@ -760,28 +756,46 @@ def extrahera_text(content: bytes, content_type: str) -> str:
     return content.decode("utf-8", errors="replace")
 
 
-def hamta_fulltext(artikel: dict) -> tuple[str, str] | None:
+class FulltextSaknas(Exception):
+    """Fulltexten kunde inte hämtas; meddelandet anger orsaken."""
+
+
+def hamta_fulltext(artikel: dict) -> tuple[str, str]:
     """
     Hämtar, konverterar och returnerar (text, content_type) för en artikel.
     Väljer bästa tillgängliga format automatiskt.
+
+    Kastar FulltextSaknas med orsaken när ingen text kan hämtas, så att
+    verktyget kan säga varför i stället för bara att det misslyckades.
+    BotskyddFel släpps igenom.
     """
     url = artikel.get("artikel_url")
     if not url:
-        return None
-    galleys = hamta_galley_urls(url)
+        raise FulltextSaknas("artikeln saknar länk till en artikelsida hos Publicera")
+    try:
+        galleys = hamta_galley_urls(url)
+    except PubliceraFel as fel:
+        raise FulltextSaknas(f"artikelsidan kunde inte hämtas: {fel}") from fel
     if not galleys:
-        return None
+        raise FulltextSaknas(f"artikelsidan {url} länkar inte till någon nedladdningsbar fulltext")
     valt = valj_basta_format(galleys)
     if not valt:
-        return None
+        raise FulltextSaknas(
+            "fulltexten finns bara i format som inte kan textextraheras: "
+            + ", ".join(sorted(galleys))
+        )
     content_type, download_url = valt
     try:
         content = _http_get(download_url)
     except PubliceraFel as fel:
-        log.warning("Fulltexten kunde inte hämtas: %s", fel)
-        return None
+        raise FulltextSaknas(f"fulltexten ({content_type}) kunde inte hämtas: {fel}") from fel
     text = extrahera_text(content, content_type)
-    return (text, content_type) if text.strip() else None
+    if not text.strip():
+        raise FulltextSaknas(
+            f"textextraktionen ur {content_type} gav ingen text "
+            "(t.ex. en skannad PDF utan textlager)"
+        )
+    return text, content_type
 
 
 # ---------------------------------------------------------------------------
@@ -1195,11 +1209,16 @@ def publicera_hamta_artikel(
 
             fulltext = artikel.get("fulltext")
             fulltext_format = artikel.get("fulltext_format")
+            fulltext_orsak = ""
             if not fulltext:
-                resultat = hamta_fulltext(artikel)
-                if resultat:
-                    fulltext, fulltext_format = resultat
+                # Metadata och abstrakt är användbara även utan fulltext, så
+                # det blir ett svar med orsaken i stället för ett verktygsfel.
+                try:
+                    fulltext, fulltext_format = hamta_fulltext(artikel)
                     spara_fulltext(conn, oai_id, fulltext, fulltext_format)
+                except FulltextSaknas as fel:
+                    log.warning("Fulltext saknas för %s: %s", oai_id, fel)
+                    fulltext_orsak = str(fel)
     except BotskyddFel as fel:
         log.warning("%s", fel)
         raise ToolError(
@@ -1255,7 +1274,7 @@ def publicera_hamta_artikel(
             visning = fulltext[fran_tecken:]
         delar.append(f"\n### Fulltext\n{visning}")
     else:
-        delar.append("\n*Fulltext kunde inte hämtas för denna artikel.*")
+        delar.append(f"\n*Fulltext kunde inte hämtas: {fulltext_orsak}.*")
 
     return "\n\n".join(delar)
 
