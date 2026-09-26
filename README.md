@@ -1,6 +1,6 @@
 # KB Publicera MCP-server
 
-MCP-server för öppet tillgängliga svenska vetenskapliga tidskrifter publicerade på [KB Publicera](https://publicera.kb.se). Servern hämtar artikelmetadata via OAI-PMH-protokollet och gör innehållet sökbart via Claude.
+MCP-server för öppet tillgängliga svenska vetenskapliga tidskrifter publicerade på [KB Publicera](https://publicera.kb.se). Servern hämtar artikelmetadata via OAI-PMH-protokollet och gör innehållet sökbart för AI-assistenter via MCP.
 
 ## Vad servern gör
 
@@ -44,7 +44,7 @@ python3 mcp_server.py
 
 Transporten väljs med `MCP_TRANSPORT` i `.env`.
 
-- **stdio** — MCP-klienten startar servern som en lokal process. Se `claude_desktop_config_snippet.json`.
+- **stdio** — MCP-klienten startar servern som en lokal process. Se `mcp_klient_konfiguration.json`.
 - **http** — servern körs som en långlivad process med Streamable HTTP på `http://<MCP_HOST>:<MCP_PORT>/mcp` och kan delas av flera klienter, t.ex. bakom en reverse proxy.
 
 ```env

@@ -2,7 +2,7 @@
 """
 KB Publicera MCP-server
 
-Ger Claude tillgång till öppet tillgängliga svenska vetenskapliga tidskrifter
+Ger AI-assistenter tillgång till öppet tillgängliga svenska vetenskapliga tidskrifter
 via OAI-PMH från KB:s Publicera-plattform.
 
 Verktyg:

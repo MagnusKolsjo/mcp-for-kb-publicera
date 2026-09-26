@@ -1,5 +1,5 @@
 {
-  "_instruktion": "Lägg till 'publicera-kb'-blocket under 'mcpServers' i din claude_desktop_config.json. Filen finns på: ~/Library/Application Support/Claude/claude_desktop_config.json. Ersätt <...>-platshållarna med dina egna sökvägar.",
+  "_instruktion": "Lägg till 'publicera-kb'-blocket under 'mcpServers' i MCP-klientens konfiguration. Ersätt <...>-platshållarna med dina egna sökvägar.",
 
   "mcpServers": {
     "publicera-kb": {

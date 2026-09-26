@@ -11,6 +11,7 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
 
 ### Ändrat
 
+- Texterna är produktneutrala: README, konfigurationsexempel, kommentarer och äldre CHANGELOG-poster nämner MCP-klienten i stället för en viss klient. Konfigurationsexemplet heter nu `mcp_klient_konfiguration.json` (tidigare `claude_desktop_config_snippet.json`).
 - User-Agent-strängen följer huvudversionen: `mcp-for-kb-publicera/3.0`.
 - **Brytande: kräver `mcp` 2.x** (`mcp>=2.0,<3`). Servern bygger på `MCPServer`
   i stället för lågnivå-`Server`. Verktygsnamn, parametrar och beskrivningar
@@ -116,7 +117,7 @@ Första publika version. Samlar alla ändringar sedan intern prototyp.
 ### Bakåtbrytande ändringar
 
 - **Servernamn ändrat** — MCP-servernamnet är nu `publicera-kb` (tidigare `publicera-kb-v4`).
-  Uppdatera `mcpServers`-nyckeln i `claude_desktop_config.json` och starta om Claude Desktop.
+  Uppdatera `mcpServers`-nyckeln i MCP-klientens konfiguration och starta om klienten.
 - **`publicera_lista_tidskrifter`** — parametern heter nu `ddk_filter` (tidigare `ddc_filter`).
   Anrop med `ddc_filter` ignoreras tyst; använd `ddk_filter`.
 - **`fts_tsv`** är nu en `GENERATED ALWAYS AS`-kolumn. Schemamigrationen (M1) körs automatiskt
@@ -133,7 +134,7 @@ Första publika version. Samlar alla ändringar sedan intern prototyp.
 - `_tolka_post()` extraherar nu `pdf_url`, `tidskrift_namn`, `volym_nummer`, `issn`, `licens`
   och `datestamp` — fälten är nu ifyllda för artiklar hämtade via `publicera_hamta_artikel`.
 - `spara_artikel()` sparar alla metadatafält inklusive de ovan nämnda.
-- Schema-init sker nu vid serveruppstart med `try/except` — servern stannar kvar i Claude Desktop
+- Schema-init sker nu vid serveruppstart med `try/except` — servern stannar kvar i MCP-klienten
   även om databasen är tillfälligt nere.
 - `installera_schema` (launchd-varianten) kör `launchctl unload` innan `load` — idempotent
   vid ominstallation.
@@ -146,7 +147,7 @@ Första publika version. Samlar alla ändringar sedan intern prototyp.
   `(("%Y-%m-%d", 10), ("%Y-%m", 7), ("%Y", 4))`.
 - **Bugg 2** — DDC/DDK-inkonsekvens: parametern `ddc_filter` och miljövariabeln `PUBLICERA_DDC_FILTER`
   i config-snippeten var felaktigt namngivna. Alla förekomster är nu `ddk_filter` / `PUBLICERA_DDK_FILTER`.
-- **Bugg 3** — Hårdkodad personlig sökväg i `claude_desktop_config_snippet.json` ersatt med
+- **Bugg 3** — Hårdkodad personlig sökväg i konfigurationsexemplet (nu `mcp_klient_konfiguration.json`) ersatt med
   `/<absolut/sökväg/till>/`-platshållare.
 - **Bugg 4** — Tre olika DDL-scheman (i `01_inventera_tidskrifter.py`, `02_synka_metadata.py` och
   `mcp_server.py`) med motstridiga kolumnnamn. Alla är nu justerade mot kanoniskt schema i
