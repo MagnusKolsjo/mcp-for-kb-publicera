@@ -7,8 +7,11 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-09-26
+
 ### Ändrat
 
+- User-Agent-strängen följer huvudversionen: `mcp-for-kb-publicera/3.0`.
 - **Brytande: kräver `mcp` 2.x** (`mcp>=2.0,<3`). Servern bygger på `MCPServer`
   i stället för lågnivå-`Server`. Verktygsnamn, parametrar och beskrivningar
   är oförändrade.

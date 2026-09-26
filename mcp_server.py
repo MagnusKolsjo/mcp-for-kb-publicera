@@ -64,7 +64,7 @@ HTTP_PAUS = float(os.getenv("PUBLICERA_PAUS_SEKUNDER", "0.5"))
 # identifierbar klient men utmanar webbläsarlika User-Agents, så strängen
 # nedan ska förbli projektets egen och aldrig efterlikna en webbläsare.
 PUBLICERA_USER_AGENT = (
-    "mcp-for-kb-publicera/1.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"
+    "mcp-for-kb-publicera/3.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"
 )
 
 # Query-expansion (valfritt)
@@ -925,7 +925,7 @@ mcp = MCPServer(
         "anger anropet för att läsa vidare med fran_tecken. Citera aldrig ordagrant "
         "ur ett kapat utdrag utan att ha läst hela passagen."
     ),
-    version="2.1.0",
+    version="3.0.0",
     cache_hints=CACHE_HINTAR,
 )
 

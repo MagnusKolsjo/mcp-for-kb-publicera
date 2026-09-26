@@ -105,7 +105,7 @@ RELEVANTA_TIDSKRIFTER: list[tuple[str, str, int, str]] = [
 # identifierbar klient men utmanar webbläsarlika User-Agents, så strängen
 # nedan ska förbli projektets egen och aldrig efterlikna en webbläsare.
 PUBLICERA_USER_AGENT = (
-    "mcp-for-kb-publicera/1.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"
+    "mcp-for-kb-publicera/3.0 (+https://github.com/MagnusKolsjo/mcp-for-kb-publicera)"
 )
 
 
