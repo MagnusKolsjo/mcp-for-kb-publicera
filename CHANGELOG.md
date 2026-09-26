@@ -11,6 +11,7 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
 
 ### Ändrat
 
+- Frågeexpansion på serversidan har inget förvalt modellnamn. `QUERY_EXPANSION_MODEL` anges alltid i `.env` (platshållare `<modellnamn>` i `config.example.env`).
 - Texterna är produktneutrala: README, konfigurationsexempel, kommentarer och äldre CHANGELOG-poster nämner MCP-klienten i stället för en viss klient. Konfigurationsexemplet heter nu `mcp_klient_konfiguration.json` (tidigare `claude_desktop_config_snippet.json`).
 - User-Agent-strängen följer huvudversionen: `mcp-for-kb-publicera/3.0`.
 - **Brytande: kräver `mcp` 2.x** (`mcp>=2.0,<3`). Servern bygger på `MCPServer`
