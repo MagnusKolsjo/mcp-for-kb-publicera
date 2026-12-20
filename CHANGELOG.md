@@ -7,6 +7,8 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
 
 ## [Unreleased]
 
+## [3.0.1] — 2026-12-21
+
 ### Fixat
 
 - `--installera-schema` väljer Python-tolken i ordningen `PYTHON_SOKVAG`, `.venv` i

@@ -925,7 +925,7 @@ mcp = MCPServer(
         "anger anropet för att läsa vidare med fran_tecken. Citera aldrig ordagrant "
         "ur ett kapat utdrag utan att ha läst hela passagen."
     ),
-    version="3.0.0",
+    version="3.0.1",
     cache_hints=CACHE_HINTAR,
 )
 
