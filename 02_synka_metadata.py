@@ -643,18 +643,22 @@ def installera_schema(script_sokvag: str) -> None:
       cron     — fungerar på Linux och macOS
 
     Tidpunkt styrs av CRON_SCHEMA i .env (standard: 03:30 varje natt).
-    Python-sökväg styrs av PYTHON_SOKVAG i .env (standard: ../.venv/bin/python3
-    relativt skriptmappen, dvs. ~/MCP-Servers/.venv/bin/python3).
+    Python-sökväg styrs av PYTHON_SOKVAG i .env. Utan den används .venv i
+    skriptmappen om den finns, annars .venv i mappen ovanför.
     """
     schemalaggare = os.getenv("SCHEMALAGGARE", "launchd").lower()
     cron_schema   = os.getenv("CRON_SCHEMA", "30 3 * * *")
     script_abs    = str(Path(script_sokvag).resolve())
     skript_mapp   = Path(script_sokvag).parent.resolve()
 
-    # Bygg absolut Python-sökväg — standard: den gemensamma venv i MCP-Servers
-    python_rel = os.getenv("PYTHON_SOKVAG", "../.venv/bin/python3")
+    # Bygg absolut Python-sökväg. Symlänkar följs inte, så att en venv som är en
+    # symlänk kan bytas utan att jobbet installeras om.
+    python_rel = os.getenv("PYTHON_SOKVAG")
+    if not python_rel:
+        egen = skript_mapp / ".venv" / "bin" / "python3"
+        python_rel = str(egen if egen.exists() else skript_mapp.parent / ".venv" / "bin" / "python3")
     if not os.path.isabs(python_rel):
-        python_abs = str((skript_mapp / python_rel).resolve())
+        python_abs = os.path.normpath(skript_mapp / python_rel)
     else:
         python_abs = python_rel
 

@@ -7,6 +7,13 @@ Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.0.0/).
 
 ## [Unreleased]
 
+### Fixat
+
+- `--installera-schema` väljer Python-tolken i ordningen `PYTHON_SOKVAG`, `.venv` i
+  skriptmappen, `.venv` i mappen ovanför, och följer inte längre symlänkar i sökvägen. En
+  venv som är en symlänk kan då bytas utan att jobbet installeras om. `config.example.env`
+  sätter inte längre `PYTHON_SOKVAG`.
+
 ## [3.0.0] — 2026-09-26
 
 ### Ändrat
